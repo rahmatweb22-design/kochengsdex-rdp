@@ -1658,6 +1658,8 @@ class KochRunner:
         self.run_id = str(config.get("run_id") or os.environ.get("GITHUB_RUN_ID") or "")
         self.stop_file = Path(config.get("config_dir") or ".") / "stop"
         self._log_lock = threading.Lock()
+        self._logs_ready = threading.Event()
+        self._flush_lock = threading.Lock()
         self._log_queue: list[dict] = []
         self._shutdown = threading.Event()
         # Diminta pengguna lewat tombol Stop saat start/install masih
@@ -1714,6 +1716,8 @@ class KochRunner:
         stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         with self._log_lock:
             self._log_queue.append({"ts": stamp, "stream": stream, "line": str(line)[:2000]})
+            if len(self._log_queue) == 1:
+                self._logs_ready.set()
             if len(self._log_queue) > 500:
                 del self._log_queue[: len(self._log_queue) - 500]
 
@@ -1724,6 +1728,8 @@ class KochRunner:
             # baris di atas batas batch menghilangkan output bot persis
             # saat proses mati cepat dan menghasilkan banyak baris.
             self._log_queue = self._log_queue[200:]
+            if not self._log_queue:
+                self._logs_ready.clear()
             return drained
 
     def _mem_mb(self, pid: int | None) -> float | None:
@@ -1838,30 +1844,44 @@ class KochRunner:
         except Exception:
             pass
 
-    def _flush_events(self) -> bool:
-        """Kirim log+status+heartbeat. False bila token ditolak (401)."""
+    def _flush_events(self, *, logs_only: bool = False) -> bool:
+        """Serialisasi pengiriman agar urutan log tetap sesuai dengan stdout."""
+        if not self._flush_lock.acquire(blocking=False):
+            return True
         try:
-            result = self.panel.call401_as_none(
-                "POST",
-                "/api/agent3/events",
-                {"instance_id": self.instance_id, "logs": self._drain_logs(), "status": self._status_block()},
-            )
+            data = {"instance_id": self.instance_id, "logs": self._drain_logs()}
+            if not logs_only:
+                data["status"] = self._status_block()
+            elif not data["logs"]:
+                return True
+            result = self.panel.call401_as_none("POST", "/api/agent3/events", data)
+            if result is not None and not logs_only:
+                self._write_status_file()
+            return result is not None
         except Exception:
             return True
-        if result is not None:
-            self._write_status_file()
-        return result is not None
+        finally:
+            self._flush_lock.release()
 
     def flusher_loop(self) -> None:
+        next_status = 0.0
         while not self._shutdown.is_set():
-            if not self._flush_events():
+            remaining = next_status - time.monotonic()
+            if remaining > 0 and self._logs_ready.wait(min(remaining, 0.5)):
+                # Gabungkan keluaran singkat dan batasi laju saat stdout padat.
+                if self._shutdown.wait(0.35):
+                    break
+            full = time.monotonic() >= next_status
+            if not full and not self._logs_ready.is_set():
+                continue
+            if not self._flush_events(logs_only=not full):
                 self.emit("Panel menolak token agent (401); menghentikan agent.")
                 self._auth_fatal = True
                 self._shutdown.set()
                 return
-            self._shutdown.wait(3)
+            if full:
+                next_status = time.monotonic() + 3
 
-    # -- subprocess helpers --------------------------------------------------
     def _ffmpeg_bin_dirs(self) -> list[Path]:
         """Direktori bin FFmpeg global: instalasi mesin setup.ps1 lebih
         dulu, lalu cadangan per-pengguna (dipakai self-heal bila folder
@@ -4798,10 +4818,10 @@ class KochRunner:
         # terbaca juga disimpan ke tail bot untuk ringkasan exit-code.
         try:
             while True:
-                line = stream.readline()
+                line = stream.readline(8192)
                 if not line:
                     break
-                text = line.rstrip("\r\n")
+                text = line.rstrip("\r\n")[:2000]
                 self._bot_output_tail.append(text)
                 if len(self._bot_output_tail) > 120:
                     del self._bot_output_tail[: len(self._bot_output_tail) - 120]
@@ -4923,6 +4943,8 @@ class KochRunner:
             work_dir = cwd or self.project_dir
             self.emit(f"Menjalankan bot: {label} (cwd={work_dir}) perintah: {' '.join(str(c) for c in cmd)}")
             child_env = self._child_env()
+            if runtime == "python":
+                child_env.setdefault("PYTHONUNBUFFERED", "1")
             child_env.update(self._start_env_overrides or {})
             try:
                 proc = subprocess.Popen(

@@ -1744,6 +1744,14 @@ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
   }
 }
 
+# Prepare desktop entry points only. A graphics dependency must never block RDP.
+try {
+  $blenderSetup = Join-Path $PSScriptRoot '..\scripts\blender\install.ps1'
+  & $blenderSetup -DesktopUser $user
+} catch {
+  Write-Skip "Blender setup unavailable: $($_.Exception.Message). Continuing RDP setup."
+}
+
 # ---------------------------------------------------------------------------
 # Connection tunnel: Tailscale (default) atau FRPC ke VPS Gateway
 # ---------------------------------------------------------------------------
